@@ -834,9 +834,15 @@ impl FileDescriptorRegistry {
     ///   * There are files descriptors in the registry that are no longer open
     ///   * A file descriptor's saved state is not equal to the current state
     #[tracing::instrument(level = "trace", skip_all)]
-    pub fn audit(&self) -> AuditResult<()> {
+    pub fn audit(&mut self) -> AuditResult<()> {
         debug_assert_single_threaded();
+        self.audit_once().or_else(|_| {
+            self.sync_fd_state_and_registry();
+            self.audit_once()
+        })
+    }
 
+    fn audit_once(&self) -> AuditResult<()> {
         for item in
             self.data.iter().filter(|entry| !entry.closed()).zip_longest(ProcFdIterator::new()?)
         {
@@ -909,8 +915,34 @@ impl FileDescriptorRegistry {
             entry.execute(dev_null_fd, fork_type)?;
         }
 
-        self.species.sync_fd_state();
+        match fork_type {
+            ForkType::Subspecies => self.sync_fd_state_and_registry(),
+            ForkType::Application => self.species.sync_fd_state(),
+        }
         Ok(())
+    }
+
+    // Close library-owned FDs before inspecting the process FD table.
+    // Do not log between cleanup and registry invalidation.
+    fn sync_fd_state_and_registry(&mut self) {
+        let open_ignored_fds: ArrayVec<RawFd, REGISTRY_SIZE> = self
+            .data
+            .iter()
+            .filter(|entry| {
+                entry.action == Action::Ignore && sys::fcntl_getfd(entry.fd).is_ok()
+            })
+            .map(|entry| entry.fd)
+            .collect();
+
+        self.species.sync_fd_state();
+
+        self.data.retain(|entry| {
+            !open_ignored_fds.contains(&entry.fd)
+                || !matches!(
+                    sys::fcntl_getfd(entry.fd),
+                    Err(sys::Error::Libc(errno)) if errno.is(libc::EBADF)
+                )
+        });
     }
 
     /// Queries the Zygote and species allowed files lists.
@@ -1001,6 +1033,20 @@ impl FileDescriptorRegistry {
     #[tracing::instrument(level = "trace", skip_all)]
     pub fn register_new(&mut self) -> FdRegistryResult<()> {
         debug_assert_single_threaded();
+        let initial_len = self.data.len();
+        match self.register_new_once() {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // A failed scan may have appended entries without sorting them.
+                // Restore the original sorted prefix before cleanup and retry.
+                self.data.truncate(initial_len);
+                self.sync_fd_state_and_registry();
+                self.register_new_once()
+            }
+        }
+    }
+
+    fn register_new_once(&mut self) -> FdRegistryResult<()> {
         assert!(self.data.is_sorted_by_key(|entry| entry.fd));
 
         let mut registry_index: usize = 0;
