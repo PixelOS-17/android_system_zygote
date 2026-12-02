@@ -853,7 +853,14 @@ impl FileDescriptorRegistry {
     ///   * There are files descriptors in the registry that are no longer open
     ///   * A file descriptor's saved state is not equal to the current state
     #[tracing::instrument(level = "trace", skip_all)]
-    pub fn audit(&self) -> AuditResult<()> {
+    pub fn audit(&mut self) -> AuditResult<()> {
+        self.audit_once().or_else(|_| {
+            self.sync_fd_state_and_registry();
+            self.audit_once()
+        })
+    }
+
+    fn audit_once(&self) -> AuditResult<()> {
         for item in
             self.data.iter().filter(|entry| !entry.closed()).zip_longest(ProcFdIterator::new()?)
         {
@@ -955,6 +962,15 @@ impl FileDescriptorRegistry {
         Ok(())
     }
 
+    // With logd stopped, liblog can leave an unconnected socket behind or reuse a
+    // registered descriptor for pmsg. Close the library-owned descriptors and mark
+    // their entries closed before scanning again. Nothing may log in between, or
+    // liblog reopens them.
+    fn sync_fd_state_and_registry(&mut self) {
+        self.species.sync_fd_state();
+        self.update_externally_closed_fd_entries();
+    }
+
     /// Update registry entries for file descriptors that have been closed outside
     /// of the registry (e.g. by `Species::sync_fd_state`).
     fn update_externally_closed_fd_entries(&mut self) {
@@ -1021,6 +1037,13 @@ impl FileDescriptorRegistry {
     /// descriptors using a default action.
     #[tracing::instrument(level = "trace", skip_all)]
     pub fn register_new(&mut self, context: Context) -> FdRegistryResult<()> {
+        self.register_new_once(context).or_else(|_| {
+            self.sync_fd_state_and_registry();
+            self.register_new_once(context)
+        })
+    }
+
+    fn register_new_once(&mut self, context: Context) -> FdRegistryResult<()> {
         debug_assert!(self.data.is_sorted_by_key(|entry| entry.fd));
 
         for fd_result in ProcFdIterator::new()? {
